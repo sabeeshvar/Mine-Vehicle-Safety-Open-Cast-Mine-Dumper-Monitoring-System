@@ -1,0 +1,1 @@
+# Mine-Vehicle-Safety-Open-Cast-Mine-Dumper-Monitoring-System
