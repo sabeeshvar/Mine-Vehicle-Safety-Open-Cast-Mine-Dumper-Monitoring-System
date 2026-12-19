@@ -1,0 +1,454 @@
+
+#include <SPI.h>
+#include <LoRa.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <TinyGPSPlus.h>
+
+// =====================================
+// VEHICLE CONFIGURATION
+// =====================================
+
+// Change to 1 for Dumper 1
+// Change to 2 for Dumper 2
+
+#define VEHICLE_ID 1
+
+// =====================================
+// GPS CONFIGURATION
+// =====================================
+
+#define GPS_RX 16
+#define GPS_TX 17
+
+HardwareSerial gpsSerial(2);
+TinyGPSPlus gps;
+
+// =====================================
+// LORA CONFIGURATION
+// =====================================
+
+#define LORA_SS   5
+#define LORA_RST  14
+#define LORA_DIO0 26
+
+#define LORA_FREQUENCY 433E6
+
+// =====================================
+// LCD CONFIGURATION
+// =====================================
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =====================================
+// BUZZER CONFIGURATION
+// =====================================
+
+#define BUZZER_PIN 25
+
+// =====================================
+// SAFETY CONFIGURATION
+// =====================================
+
+const float SAFE_DISTANCE = 30.0; // metres
+
+const unsigned long SEND_INTERVAL = 1200;
+const unsigned long PEER_TIMEOUT = 10000;
+
+// =====================================
+// VEHICLE DATA
+// =====================================
+
+double myLatitude = 0;
+double myLongitude = 0;
+double mySpeed = 0;
+
+double peerLatitude = 0;
+double peerLongitude = 0;
+double peerSpeed = 0;
+
+bool gpsAvailable = false;
+bool peerAvailable = false;
+
+float vehicleDistance = -1;
+
+unsigned long lastSend = 0;
+unsigned long lastPeerReceived = 0;
+unsigned long lastLCDUpdate = 0;
+unsigned long lastBuzzerUpdate = 0;
+
+bool buzzerState = false;
+
+// =====================================
+// DISTANCE CALCULATION
+// HAVERSINE FORMULA
+// =====================================
+
+double calculateDistance(
+  double lat1,
+  double lon1,
+  double lat2,
+  double lon2
+) {
+  const double R = 6371000.0;
+
+  double dLat = radians(lat2 - lat1);
+  double dLon = radians(lon2 - lon1);
+
+  lat1 = radians(lat1);
+  lat2 = radians(lat2);
+
+  double a =
+    sin(dLat / 2) * sin(dLat / 2) +
+    cos(lat1) * cos(lat2) *
+    sin(dLon / 2) * sin(dLon / 2);
+
+  double c = 2 * atan2(
+    sqrt(a),
+    sqrt(1 - a)
+  );
+
+  return R * c;
+}
+
+// =====================================
+// SEND VEHICLE INFORMATION
+// =====================================
+
+void sendVehicleData() {
+
+  if (!gpsAvailable) {
+    return;
+  }
+
+  String packet = "";
+
+  packet += String(VEHICLE_ID);
+  packet += ",";
+  packet += String(myLatitude, 6);
+  packet += ",";
+  packet += String(myLongitude, 6);
+  packet += ",";
+  packet += String(mySpeed, 2);
+
+  LoRa.beginPacket();
+  LoRa.print(packet);
+  LoRa.endPacket();
+
+  Serial.print("Sent: ");
+  Serial.println(packet);
+}
+
+// =====================================
+// RECEIVE OTHER VEHICLE DATA
+// =====================================
+
+void receiveVehicleData() {
+
+  int packetSize = LoRa.parsePacket();
+
+  if (packetSize == 0) {
+    return;
+  }
+
+  String received = "";
+
+  while (LoRa.available()) {
+    received += (char)LoRa.read();
+  }
+
+  Serial.print("Received: ");
+  Serial.println(received);
+
+  int firstComma = received.indexOf(',');
+  int secondComma = received.indexOf(',', firstComma + 1);
+  int thirdComma = received.indexOf(',', secondComma + 1);
+
+  if (
+    firstComma < 0 ||
+    secondComma < 0 ||
+    thirdComma < 0
+  ) {
+    return;
+  }
+
+  int receivedID = received.substring(0, firstComma).toInt();
+
+  // Ignore our own vehicle ID
+  if (receivedID == VEHICLE_ID) {
+    return;
+  }
+
+  double lat = received.substring(
+    firstComma + 1,
+    secondComma
+  ).toDouble();
+
+  double lon = received.substring(
+    secondComma + 1,
+    thirdComma
+  ).toDouble();
+
+  double speed = received.substring(
+    thirdComma + 1
+  ).toDouble();
+
+  if (
+    !isfinite(lat) ||
+    !isfinite(lon) ||
+    !isfinite(speed) ||
+    lat < -90 || lat > 90 ||
+    lon < -180 || lon > 180 ||
+    speed < 0 || speed > 300
+  ) {
+    return;
+  }
+
+  peerLatitude = lat;
+  peerLongitude = lon;
+  peerSpeed = speed;
+
+  peerAvailable = true;
+  lastPeerReceived = millis();
+
+  Serial.println("Other vehicle detected!");
+}
+
+// =====================================
+// UPDATE DISTANCE
+// =====================================
+
+void updateDistance() {
+
+  if (
+    !gpsAvailable ||
+    !peerAvailable ||
+    millis() - lastPeerReceived > PEER_TIMEOUT
+  ) {
+    peerAvailable = false;
+    vehicleDistance = -1;
+    return;
+  }
+
+  vehicleDistance = calculateDistance(
+    myLatitude,
+    myLongitude,
+    peerLatitude,
+    peerLongitude
+  );
+
+  Serial.print("Distance: ");
+  Serial.print(vehicleDistance);
+  Serial.println(" metres");
+}
+
+// =====================================
+// BUZZER WARNING
+// =====================================
+
+void updateBuzzer() {
+
+  if (
+    vehicleDistance >= 0 &&
+    vehicleDistance < SAFE_DISTANCE
+  ) {
+
+    if (millis() - lastBuzzerUpdate >= 300) {
+
+      lastBuzzerUpdate = millis();
+
+      buzzerState = !buzzerState;
+
+      digitalWrite(
+        BUZZER_PIN,
+        buzzerState ? HIGH : LOW
+      );
+    }
+
+  } else {
+
+    digitalWrite(BUZZER_PIN, LOW);
+    buzzerState = false;
+  }
+}
+
+// =====================================
+// LCD DISPLAY
+// =====================================
+
+void updateLCD() {
+
+  if (millis() - lastLCDUpdate < 500) {
+    return;
+  }
+
+  lastLCDUpdate = millis();
+
+  lcd.clear();
+
+  // First line: Vehicle ID and GPS status
+
+  lcd.setCursor(0, 0);
+
+  lcd.print("DUMPER ");
+  lcd.print(VEHICLE_ID);
+
+  if (gpsAvailable) {
+    lcd.print(" GPS OK");
+  } else {
+    lcd.print(" GPS WAIT");
+  }
+
+  // Second line: Distance / Warning
+
+  lcd.setCursor(0, 1);
+
+  if (!peerAvailable) {
+
+    lcd.print("Waiting Vehicle");
+
+  } else if (vehicleDistance >= 0 &&
+             vehicleDistance < SAFE_DISTANCE) {
+
+    lcd.print("WARNING CLOSE!");
+
+  } else if (vehicleDistance >= 0) {
+
+    lcd.print("Dist:");
+    lcd.print(vehicleDistance, 1);
+    lcd.print("m");
+  }
+}
+
+// =====================================
+// SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // GPS
+  gpsSerial.begin(
+    9600,
+    SERIAL_8N1,
+    GPS_RX,
+    GPS_TX
+  );
+
+  // Buzzer
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // LCD
+  Wire.begin(21, 22);
+
+  lcd.init();
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+  lcd.print("MINE VEHICLE");
+  lcd.setCursor(0, 1);
+  lcd.print("SAFETY SYSTEM");
+
+  delay(2000);
+
+  // LoRa
+  SPI.begin(18, 19, 23, LORA_SS);
+
+  LoRa.setPins(
+    LORA_SS,
+    LORA_RST,
+    LORA_DIO0
+  );
+
+  if (!LoRa.begin(LORA_FREQUENCY)) {
+
+    Serial.println("LoRa initialization failed!");
+
+    lcd.clear();
+    lcd.print("LORA ERROR");
+
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  LoRa.setSyncWord(0xF3);
+  LoRa.setSpreadingFactor(7);
+  LoRa.setSignalBandwidth(125E3);
+  LoRa.setCodingRate4(5);
+  LoRa.enableCrc();
+
+  Serial.println("LoRa initialized!");
+
+  lcd.clear();
+  lcd.print("SYSTEM READY");
+
+  delay(1500);
+
+  // Offset the initial transmission
+  lastSend = millis() + (VEHICLE_ID == 2 ? 500 : 0);
+}
+
+// =====================================
+// MAIN LOOP
+// =====================================
+
+void loop() {
+
+  // 1. Read GPS information
+
+  while (gpsSerial.available()) {
+
+    gps.encode(gpsSerial.read());
+  }
+
+  // 2. Check GPS availability
+
+  if (
+    gps.location.isValid() &&
+    gps.location.age() < 5000
+  ) {
+
+    gpsAvailable = true;
+
+    myLatitude = gps.location.lat();
+    myLongitude = gps.location.lng();
+
+    if (gps.speed.isValid()) {
+      mySpeed = gps.speed.kmph();
+    }
+
+  } else {
+
+    gpsAvailable = false;
+  }
+
+  // 3. Receive nearby vehicle information
+
+  receiveVehicleData();
+
+  // 4. Send our vehicle information
+
+  if (
+    millis() - lastSend >= SEND_INTERVAL
+  ) {
+
+    lastSend = millis();
+
+    sendVehicleData();
+  }
+
+  // 5. Calculate distance
+
+  updateDistance();
+
+  // 6. Generate proximity warning
+
+  updateBuzzer();
+
+  // 7. Update LCD
+
+  updateLCD();
+}
